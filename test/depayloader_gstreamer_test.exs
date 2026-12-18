@@ -15,15 +15,10 @@ defmodule Membrane.RTP.AV1.Depayloader.GStreamerTest do
 
   alias Membrane.RTP.AV1.Depayloader
   alias Membrane.RTP.AV1.Depayloader.State
-  alias Membrane.AV1.LEB128
+  alias Membrane.RTP.AV1.LEB128
   alias Membrane.Buffer
 
   import Membrane.RTP.AV1.TestHelperUtils
-
-  # OBU type constants
-  @obu_sequence_header 1
-  @obu_frame_header 3
-  @obu_frame 6
 
   describe "GStreamer payloading (N=0, OBUs without size fields)" do
     test "handles W=1 packet with single FRAME_HEADER OBU (no false sequence header detection)" do
@@ -72,7 +67,7 @@ defmodule Membrane.RTP.AV1.Depayloader.GStreamerTest do
       state = init_depayloader()
       buffer = build_rtp_buffer(payload, marker: true, timestamp: 1000)
 
-      {actions, new_state} = Depayloader.handle_buffer(:input, buffer, %{}, state)
+      {_actions, new_state} = Depayloader.handle_buffer(:input, buffer, %{}, state)
 
       # Should NOT falsely detect a sequence header from the 0x0A, 0x0B bytes
       # Since there's no real sequence header, it should either:

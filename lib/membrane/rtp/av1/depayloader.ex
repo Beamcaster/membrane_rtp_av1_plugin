@@ -472,10 +472,10 @@ defmodule Membrane.RTP.AV1.Depayloader do
     case LEB128.read(data) do
       {:ok, leb_size, obu_length} ->
         # Skip past LEB128 bytes and extract OBU
-        <<_leb::binary-size(leb_size), rest::binary>> = data
+        <<_leb::binary-size(^leb_size), rest::binary>> = data
 
         if obu_length <= byte_size(rest) do
-          <<obu::binary-size(obu_length), remaining::binary>> = rest
+          <<obu::binary-size(^obu_length), remaining::binary>> = rest
           extract_length_prefixed_obus(remaining, [obu | acc])
         else
           # Truncated OBU - take what's available
@@ -500,10 +500,10 @@ defmodule Membrane.RTP.AV1.Depayloader do
   defp extract_w_obus(data, remaining_count, acc) do
     case LEB128.read(data) do
       {:ok, leb_size, obu_length} ->
-        <<_leb::binary-size(leb_size), rest::binary>> = data
+        <<_leb::binary-size(^leb_size), rest::binary>> = data
 
         if obu_length <= byte_size(rest) do
-          <<obu::binary-size(obu_length), remaining::binary>> = rest
+          <<obu::binary-size(^obu_length), remaining::binary>> = rest
           extract_w_obus(remaining, remaining_count - 1, [obu | acc])
         else
           # Truncated - take remaining as last OBU
@@ -1404,7 +1404,7 @@ defmodule Membrane.RTP.AV1.Depayloader do
   end
 
   defp scan_for_obu_boundary(data, offset) do
-    <<_::binary-size(offset), rest::binary>> = data
+    <<_::binary-size(^offset), rest::binary>> = data
 
     case rest do
       <<header::8, _::binary>> ->
@@ -1469,7 +1469,7 @@ defmodule Membrane.RTP.AV1.Depayloader do
   defp iterate_obus_with_data_impl(data, acc, fun) do
     case get_obu_total_size(data) do
       {:ok, total_size} when total_size > 0 and total_size <= byte_size(data) ->
-        <<obu_data::binary-size(total_size), rest::binary>> = data
+        <<obu_data::binary-size(^total_size), rest::binary>> = data
 
         case parse_obu_header(obu_data) do
           {:ok, obu_info} ->
