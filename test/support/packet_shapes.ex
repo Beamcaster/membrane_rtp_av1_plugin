@@ -33,6 +33,12 @@ defmodule Membrane.RTP.AV1.TestSupport.PacketShapes do
   end
 
   @doc """
+  The packet holds complete OBUs and no fragment.
+  """
+  @spec whole_obus_only?(Packetizer.packet()) :: boolean()
+  def whole_obus_only?(packet), do: packet.z == 0 and packet.y == 0
+
+  @doc """
   The packet continues an OBU from the previous packet and leaves it
   unfinished for the next one.
   """
