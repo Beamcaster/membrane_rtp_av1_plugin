@@ -136,6 +136,45 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
   end
 
   @doc """
+  Generates a stream in which two neighbouring packets of one temporal unit
+  arrive in the wrong order.
+
+  Returns the temporal units and the packets in arrival order. Takes the
+  options of `stream/1`.
+  """
+  @spec stream_with_adjacent_swap(keyword()) ::
+          StreamData.t(%{units: [temporal_unit(), ...], received: [Packetizer.packet()]})
+  def stream_with_adjacent_swap(opts \\ []) do
+    streams =
+      filter(
+        stream(opts),
+        &Enum.any?(&1, fn unit -> length(unit.packets) >= 2 end),
+        @max_filter_attempts
+      )
+
+    gen all(
+          units <- streams,
+          positions =
+            for(
+              {unit, unit_index} <- Enum.with_index(units),
+              packet_index <- 0..(length(unit.packets) - 2)//1,
+              do: {unit_index, packet_index}
+            ),
+          {swapped_unit, swapped_packet} <- member_of(positions)
+        ) do
+      received =
+        units
+        |> Enum.with_index()
+        |> Enum.flat_map(fn
+          {unit, ^swapped_unit} -> swap_with_next(unit.packets, swapped_packet)
+          {unit, _unit_index} -> unit.packets
+        end)
+
+      %{units: units, received: received}
+    end
+  end
+
+  @doc """
   Generates a temporal unit whose first OBU is fragmented, each fragment being
   the only element of a W=1 packet except the last one, which shares its
   packet with the whole OBUs that follow.
@@ -281,6 +320,11 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
       |> shuffle()
       |> map(&(&1 |> Enum.take(count) |> Enum.sort()))
     end)
+  end
+
+  defp swap_with_next(packets, index) do
+    {before, [first, second | rest]} = Enum.split(packets, index)
+    before ++ [second, first | rest]
   end
 
   defp weighted_boolean(true_weight, false_weight) do
