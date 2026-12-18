@@ -83,4 +83,75 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
       end
     end
   end
+
+  describe "a first fragment in a packet that gives W as the element count" do
+    property "follows the whole OBUs before it and is completed by later packets" do
+      check all(
+              unit <- Generators.obus_then_fragmented_obu(length_prefix_first: false),
+              max_runs: 500
+            ) do
+        assert DepayloaderRunner.run(unit.packets).payloads == [unit.expected]
+      end
+    end
+  end
+
+  # RFC 9628 section 4.4: with W=0 every OBU element has a length field, also
+  # a last element that is a fragment continued in the next packet (Y=1).
+  describe "a first fragment in a W=0 packet" do
+    @describetag :known_bug
+
+    test "is joined with its continuation" do
+      frame = %{type: 6, extension: nil, has_size?: false, payload: <<1, 2, 3, 4>>}
+
+      packets =
+        [
+          %{
+            fragments: Packetizer.fragment(Packetizer.serialize_obu(frame), [3]),
+            new_packet_after?: true
+          }
+        ]
+        |> Packetizer.group()
+        |> Packetizer.build(length_prefix_all: [true, false])
+
+      assert Enum.map(packets, & &1.payload) == [<<0x40, 3, 0x30, 1, 2>>, <<0x90, 3, 4>>]
+
+      assert DepayloaderRunner.run(packets).payloads == [<<0x12, 0x00, 0x32, 4, 1, 2, 3, 4>>]
+    end
+
+    property "is joined with its continuation, whatever precedes it in the packet" do
+      check all(unit <- Generators.obus_then_fragmented_obu(), max_runs: 500) do
+        assert DepayloaderRunner.run(unit.packets).payloads == [unit.expected]
+      end
+    end
+  end
+
+  describe "any valid packing" do
+    @tag :known_bug
+    property "yields every temporal unit as it went in" do
+      check all(units <- Generators.stream(), max_runs: 500) do
+        packets = Enum.flat_map(units, & &1.packets)
+
+        assert DepayloaderRunner.run(packets).payloads == Enum.map(units, & &1.expected)
+      end
+    end
+
+    property "yields every temporal unit when neither failing packet shape occurs" do
+      check all(units <- Generators.stream(every_packet: &handled_shape?/1), max_runs: 500) do
+        packets = Enum.flat_map(units, & &1.packets)
+
+        assert DepayloaderRunner.run(packets).payloads == Enum.map(units, & &1.expected)
+      end
+    end
+  end
+
+  defp handled_shape?(packet) do
+    not continuation_with_length_or_more_elements?(packet) and
+      not length_prefixed_first_fragment?(packet)
+  end
+
+  defp continuation_with_length_or_more_elements?(packet), do: packet.z == 1 and packet.w != 1
+
+  defp length_prefixed_first_fragment?(packet) do
+    packet.z == 0 and packet.y == 1 and packet.w == 0
+  end
 end

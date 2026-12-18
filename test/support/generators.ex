@@ -17,6 +17,7 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
   @obu_types [1, 3, 4, 5, 6]
   @build_options [:timestamp, :first_sequence_number, :n, :marker, :pts]
   @timestamp_step 3000
+  @max_filter_attempts 500
 
   @typedoc """
   One temporal unit: the OBUs, the packets that carry them and the expected output.
@@ -57,6 +58,7 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
     `:max_fragments` pieces, `:none` keeps every OBU whole
   - `:max_obus` - default `6`
   - `:max_fragments` - default `4`
+  - `:every_packet` - a predicate; only packings whose packets all satisfy it are generated
   - the options of `obu/1` and of `Packetizer.build/2`
   """
   @spec temporal_unit(keyword()) :: StreamData.t(temporal_unit())
@@ -146,18 +148,67 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
     end
   end
 
+  @doc """
+  Generates a temporal unit whose last OBU is fragmented. Its first fragment
+  shares a packet with the whole OBUs before it, and every later fragment is
+  the only element of a W=1 packet.
+
+  ## Options
+
+  - `:leaders` - range for the number of OBUs before the fragmented one, default `0..2`
+  - `:length_prefix_first` - whether the first packet uses W=0, default `true`
+  - `:max_fragments` - default `4`
+  """
+  @spec obus_then_fragmented_obu(keyword()) :: StreamData.t(temporal_unit())
+  def obus_then_fragmented_obu(opts \\ []) do
+    min_leaders..max_leaders//1 = Keyword.get(opts, :leaders, 0..2)
+    length_prefix_first? = Keyword.get(opts, :length_prefix_first, true)
+    max_fragments = Keyword.get(opts, :max_fragments, 4)
+
+    gen all(
+          leaders <- list_of(obu(), min_length: min_leaders, max_length: max_leaders),
+          fragmented <- obu(min_payload_size: 2),
+          data = Packetizer.serialize_obu(fragmented),
+          cuts <- cut_offsets(byte_size(data), max_fragments)
+        ) do
+      entries =
+        Enum.map(
+          leaders,
+          &%{fragments: [Packetizer.serialize_obu(&1)], new_packet_after?: false}
+        ) ++ [%{fragments: Packetizer.fragment(data, cuts), new_packet_after?: true}]
+
+      build(
+        %{
+          obus: leaders ++ [fragmented],
+          drafts: Packetizer.group(entries),
+          length_prefix_all: [length_prefix_first?]
+        },
+        []
+      )
+    end
+  end
+
   defp packing(opts) do
     fragmentation = Keyword.get(opts, :fragmentation, :any)
     max_obus = Keyword.get(opts, :max_obus, 6)
     max_fragments = Keyword.get(opts, :max_fragments, 4)
 
-    gen all(
-          obus <- list_of(obu(opts), min_length: 1, max_length: max_obus),
-          entries <- fixed_list(Enum.map(obus, &entry(&1, fragmentation, max_fragments))),
-          drafts = Packetizer.group(entries),
-          length_prefix_all <- list_of(weighted_boolean(1, 3), length: length(drafts))
-        ) do
-      %{obus: obus, drafts: drafts, length_prefix_all: length_prefix_all}
+    generator =
+      gen all(
+            obus <- list_of(obu(opts), min_length: 1, max_length: max_obus),
+            entries <- fixed_list(Enum.map(obus, &entry(&1, fragmentation, max_fragments))),
+            drafts = Packetizer.group(entries),
+            length_prefix_all <- list_of(weighted_boolean(1, 3), length: length(drafts))
+          ) do
+        %{obus: obus, drafts: drafts, length_prefix_all: length_prefix_all}
+      end
+
+    case Keyword.fetch(opts, :every_packet) do
+      {:ok, predicate} ->
+        filter(generator, &Enum.all?(build(&1, []).packets, predicate), @max_filter_attempts)
+
+      :error ->
+        generator
     end
   end
 
