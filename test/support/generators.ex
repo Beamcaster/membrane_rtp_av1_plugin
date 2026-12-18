@@ -96,6 +96,56 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
     end
   end
 
+  @doc """
+  Generates a temporal unit whose first OBU is fragmented, each fragment being
+  the only element of a W=1 packet except the last one, which shares its
+  packet with the whole OBUs that follow.
+
+  ## Options
+
+  - `:followers` - range for the number of OBUs after the fragmented one, default `1..2`
+  - `:length_prefix_last` - `:sometimes` (default) lets the last packet use W=0, `:never` does not
+  - `:max_fragments` - default `4`
+  """
+  @spec fragmented_obu_then_obus(keyword()) :: StreamData.t(temporal_unit())
+  def fragmented_obu_then_obus(opts \\ []) do
+    min_followers..max_followers//1 = Keyword.get(opts, :followers, 1..2)
+    max_fragments = Keyword.get(opts, :max_fragments, 4)
+
+    length_prefix_last =
+      case Keyword.get(opts, :length_prefix_last, :sometimes) do
+        :sometimes -> boolean()
+        :never -> constant(false)
+      end
+
+    gen all(
+          fragmented <- obu(min_payload_size: 2),
+          data = Packetizer.serialize_obu(fragmented),
+          cuts <- cut_offsets(byte_size(data), max_fragments),
+          followers <- list_of(obu(), min_length: min_followers, max_length: max_followers),
+          length_prefix_last? <- length_prefix_last
+        ) do
+      entries = [
+        %{fragments: Packetizer.fragment(data, cuts), new_packet_after?: false}
+        | Enum.map(
+            followers,
+            &%{fragments: [Packetizer.serialize_obu(&1)], new_packet_after?: false}
+          )
+      ]
+
+      drafts = Packetizer.group(entries)
+
+      build(
+        %{
+          obus: [fragmented | followers],
+          drafts: drafts,
+          length_prefix_all: List.duplicate(false, length(drafts) - 1) ++ [length_prefix_last?]
+        },
+        []
+      )
+    end
+  end
+
   defp packing(opts) do
     fragmentation = Keyword.get(opts, :fragmentation, :any)
     max_obus = Keyword.get(opts, :max_obus, 6)
@@ -131,18 +181,19 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
   end
 
   defp cuts(size, :any, max_fragments) when size >= 2 and max_fragments >= 2 do
-    offsets =
-      bind(integer(1..(min(max_fragments, size) - 1)), fn count ->
-        1..(size - 1)
-        |> Enum.to_list()
-        |> shuffle()
-        |> map(&(&1 |> Enum.take(count) |> Enum.sort()))
-      end)
-
-    frequency([{3, constant([])}, {2, offsets}])
+    frequency([{3, constant([])}, {2, cut_offsets(size, max_fragments)}])
   end
 
   defp cuts(_size, _fragmentation, _max_fragments), do: constant([])
+
+  defp cut_offsets(size, max_fragments) when size >= 2 and max_fragments >= 2 do
+    bind(integer(1..(min(max_fragments, size) - 1)), fn count ->
+      1..(size - 1)
+      |> Enum.to_list()
+      |> shuffle()
+      |> map(&(&1 |> Enum.take(count) |> Enum.sort()))
+    end)
+  end
 
   defp weighted_boolean(true_weight, false_weight) do
     frequency([{false_weight, constant(false)}, {true_weight, constant(true)}])
