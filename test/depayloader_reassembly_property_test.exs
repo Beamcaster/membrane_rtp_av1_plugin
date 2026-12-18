@@ -7,7 +7,7 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Membrane.RTP.AV1.TestSupport.{DepayloaderRunner, Generators, Packetizer}
+  alias Membrane.RTP.AV1.TestSupport.{DepayloaderRunner, Generators, PacketShapes, Packetizer}
 
   @moduletag :capture_log
 
@@ -136,22 +136,11 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
     end
 
     property "yields every temporal unit when neither failing packet shape occurs" do
-      check all(units <- Generators.stream(every_packet: &handled_shape?/1), max_runs: 500) do
+      check all(units <- Generators.stream(every_packet: &PacketShapes.plain?/1), max_runs: 500) do
         packets = Enum.flat_map(units, & &1.packets)
 
         assert DepayloaderRunner.run(packets).payloads == Enum.map(units, & &1.expected)
       end
     end
-  end
-
-  defp handled_shape?(packet) do
-    not continuation_with_length_or_more_elements?(packet) and
-      not length_prefixed_first_fragment?(packet)
-  end
-
-  defp continuation_with_length_or_more_elements?(packet), do: packet.z == 1 and packet.w != 1
-
-  defp length_prefixed_first_fragment?(packet) do
-    packet.z == 0 and packet.y == 1 and packet.w == 0
   end
 end

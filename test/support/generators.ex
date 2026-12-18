@@ -99,6 +99,43 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
   end
 
   @doc """
+  Generates a stream from which one packet is missing.
+
+  Returns the complete temporal units, the lost packet and the packets that
+  arrive, in sending order.
+
+  Takes the options of `stream/1` and `:lose`, a predicate that says which
+  packets may be the lost one (default: any).
+  """
+  @spec stream_with_one_loss(keyword()) ::
+          StreamData.t(%{
+            units: [temporal_unit(), ...],
+            lost: Packetizer.packet(),
+            received: [Packetizer.packet()]
+          })
+  def stream_with_one_loss(opts \\ []) do
+    may_be_lost? = Keyword.get(opts, :lose, fn _packet -> true end)
+    all_packets = fn units -> Enum.flat_map(units, & &1.packets) end
+
+    streams =
+      filter(
+        stream(opts),
+        &Enum.any?(all_packets.(&1), may_be_lost?),
+        @max_filter_attempts
+      )
+
+    gen all(
+          units <- streams,
+          packets = all_packets.(units),
+          candidates =
+            for({packet, index} <- Enum.with_index(packets), may_be_lost?.(packet), do: index),
+          index <- member_of(candidates)
+        ) do
+      %{units: units, lost: Enum.at(packets, index), received: List.delete_at(packets, index)}
+    end
+  end
+
+  @doc """
   Generates a temporal unit whose first OBU is fragmented, each fragment being
   the only element of a W=1 packet except the last one, which shares its
   packet with the whole OBUs that follow.
