@@ -12,6 +12,12 @@ defmodule Membrane.RTP.AV1.TestSupport.DepayloaderRunner do
   @telemetry_prefix [:membrane_rtp_av1, :depayloader]
   @telemetry_events [:fragment_dropped, :keyframe_requested, :packet_loss]
 
+  @reassembly_only [
+    require_sequence_header: false,
+    stream_format_sent: true,
+    waiting_for_keyframe: true
+  ]
+
   @typedoc """
   Outcome of a run.
 
@@ -32,12 +38,14 @@ defmodule Membrane.RTP.AV1.TestSupport.DepayloaderRunner do
   @doc """
   Runs the packets through `Depayloader.handle_buffer/4` in the given order.
 
-  `state_fields` override fields of the initial state. Sequence header
-  management is off by default, so that the output depends on reassembly only.
+  `state_fields` override fields of the initial state. By default sequence
+  header management is off, the stream format counts as sent and a keyframe
+  counts as requested. The output then depends on reassembly only: nothing is
+  withheld for unknown dimensions and no keyframe is requested at the start.
   """
   @spec run([Packetizer.packet()], keyword()) :: result()
   def run(packets, state_fields \\ []) do
-    state = struct!(State, Keyword.merge([require_sequence_header: false], state_fields))
+    state = struct!(State, Keyword.merge(@reassembly_only, state_fields))
     run_id = make_ref()
 
     :telemetry.attach_many(
