@@ -190,7 +190,7 @@ defmodule Membrane.RTP.AV1.Depayloader.GStreamerTest do
         build_aggregation_header(w: 1, n: 0) <>
           inter_frame_obu
 
-      inter_buffer = build_rtp_buffer(inter_payload, marker: true, timestamp: 2000)
+      inter_buffer = build_rtp_buffer(inter_payload, marker: true, timestamp: 2000, seq: 2)
       {actions, new_state} = Depayloader.handle_buffer(:input, inter_buffer, %{}, state)
 
       assert new_state.keyframe_established,

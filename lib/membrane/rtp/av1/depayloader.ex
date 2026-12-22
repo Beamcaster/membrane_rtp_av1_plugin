@@ -40,6 +40,16 @@ defmodule Membrane.RTP.AV1.Depayloader do
   - `[:membrane_rtp_av1, :depayloader, :sequence_header_cached]` - Emitted when sequence header is cached
   - `[:membrane_rtp_av1, :depayloader, :keyframe_requested]` - Emitted when PLI is sent upstream
   - `[:membrane_rtp_av1, :depayloader, :fragment_dropped]` - Emitted when fragment is dropped due to packet loss
+  - `[:membrane_rtp_av1, :depayloader, :packet_loss]` - Emitted when a gap in RTP sequence numbers is seen
+
+  ## Packet loss
+
+  The depayloader expects packets in sequence number order, as a jitter buffer
+  delivers them. After a gap it discards the temporal unit that the next packet
+  belongs to, because packets of that unit may be among the lost ones. A unit
+  whose first packet has N=1 is kept, since that packet is known to start it.
+  A packet that arrives after a later one has been handled is dropped. A jump
+  far back in sequence numbers is taken for a restarted sequence and followed.
   """
 
   use Membrane.Filter
@@ -59,6 +69,11 @@ defmodule Membrane.RTP.AV1.Depayloader do
   # =============================================================================
 
   @telemetry_prefix [:membrane_rtp_av1, :depayloader]
+
+  @sequence_number_range 65_536
+
+  # RFC 3550 appendix A.1 uses this bound to tell a late packet from a restarted sequence
+  @max_misorder 100
 
   # =============================================================================
   # OBU Type Constants (AV1 Spec Section 6.2.2)
@@ -117,6 +132,9 @@ defmodule Membrane.RTP.AV1.Depayloader do
             current_timestamp: non_neg_integer() | nil,
             current_pts: Membrane.Time.t() | nil,
             current_obu_fragment: binary() | nil,
+            last_sequence_number: 0..65_535 | nil,
+            sequence_gap?: boolean(),
+            damaged_timestamp: non_neg_integer() | nil,
             max_reorder_buffer: pos_integer(),
             require_sequence_header: boolean(),
             stream_format_sent: boolean(),
@@ -141,6 +159,9 @@ defmodule Membrane.RTP.AV1.Depayloader do
       current_pts: nil,
       # OBU fragment being assembled across packets (Z/Y fragmentation)
       current_obu_fragment: nil,
+      last_sequence_number: nil,
+      sequence_gap?: false,
+      damaged_timestamp: nil,
       # Configuration
       max_reorder_buffer: 10,
       require_sequence_header: true,
@@ -201,27 +222,107 @@ defmodule Membrane.RTP.AV1.Depayloader do
   def handle_buffer(:input, buffer, _ctx, state) do
     %Buffer{payload: payload, pts: pts, metadata: metadata} = buffer
 
-    # Handle padding-only packets (empty payload)
-    if payload == <<>> do
-      {[], state}
-    else
-      marker = get_in(metadata, [:rtp, :marker]) || false
-      rtp_timestamp = get_in(metadata, [:rtp, :timestamp]) || 0
+    marker = get_in(metadata, [:rtp, :marker]) || false
+    rtp_timestamp = get_in(metadata, [:rtp, :timestamp]) || 0
 
-      case Payload.parse(payload) do
-        {:ok, av1_payload} ->
-          do_depayload(state, av1_payload, rtp_timestamp, marker, pts)
-
-        {:error, reason} ->
-          Membrane.Logger.warning("""
-          Couldn't parse AV1 payload, reason: #{inspect(reason)}.
-          Resetting depayloader state.
-          Payload (first 32 bytes): #{inspect(binary_part(payload, 0, min(32, byte_size(payload))))}
-          """)
-
-          {[], reset_depayloader(state)}
-      end
+    case track_sequence_number(state, get_in(metadata, [:rtp, :sequence_number])) do
+      {:ok, state} -> handle_payload(state, payload, rtp_timestamp, marker, pts)
+      {:stale, state} -> {[], state}
     end
+  end
+
+  # Padding-only packets have no payload but still take a sequence number
+  defp handle_payload(state, <<>>, _timestamp, _marker, _pts), do: {[], state}
+
+  defp handle_payload(state, payload, timestamp, marker, pts) do
+    with {:ok, av1_payload} <- Payload.parse(payload),
+         {:ok, elements} <- split_obu_elements(av1_payload.payload, av1_payload.w) do
+      state = resolve_sequence_gap(state, av1_payload, timestamp)
+
+      if timestamp == state.damaged_timestamp do
+        {[], state}
+      else
+        do_depayload(
+          %{state | damaged_timestamp: nil},
+          av1_payload,
+          elements,
+          timestamp,
+          marker,
+          pts
+        )
+      end
+    else
+      {:error, reason} ->
+        Membrane.Logger.warning("""
+        Couldn't parse AV1 payload, reason: #{inspect(reason)}.
+        Dropping the temporal unit it belongs to.
+        Payload (first 32 bytes): #{inspect(binary_part(payload, 0, min(32, byte_size(payload))))}
+        """)
+
+        {[], discard_temporal_unit(state, timestamp)}
+    end
+  end
+
+  defp track_sequence_number(state, nil), do: {:ok, state}
+
+  defp track_sequence_number(%State{last_sequence_number: nil} = state, sequence_number) do
+    {:ok, %{state | last_sequence_number: sequence_number}}
+  end
+
+  defp track_sequence_number(state, sequence_number) do
+    expected = rem(state.last_sequence_number + 1, @sequence_number_range)
+
+    case Integer.mod(sequence_number - expected, @sequence_number_range) do
+      0 ->
+        {:ok, %{state | last_sequence_number: sequence_number}}
+
+      lost_packets when lost_packets < div(@sequence_number_range, 2) ->
+        Membrane.Logger.warning(
+          "Lost #{lost_packets} RTP packet(s): expected sequence number #{expected}, got #{sequence_number}"
+        )
+
+        :telemetry.execute(
+          @telemetry_prefix ++ [:packet_loss],
+          %{lost_packets: lost_packets},
+          %{expected_sequence_number: expected, sequence_number: sequence_number}
+        )
+
+        state = handle_packet_loss(state)
+        {:ok, %{state | last_sequence_number: sequence_number, sequence_gap?: true}}
+
+      behind when behind >= @sequence_number_range - @max_misorder ->
+        Membrane.Logger.debug(
+          "Dropping RTP packet #{sequence_number} that arrived after #{state.last_sequence_number}"
+        )
+
+        {:stale, state}
+
+      _restarted ->
+        Membrane.Logger.warning(
+          "RTP sequence number jumped from #{state.last_sequence_number} to #{sequence_number}, following the new sequence"
+        )
+
+        state = handle_packet_loss(state)
+        {:ok, %{state | last_sequence_number: sequence_number, sequence_gap?: true}}
+    end
+  end
+
+  defp resolve_sequence_gap(%State{sequence_gap?: false} = state, _av1_payload, _timestamp),
+    do: state
+
+  # RFC 9628 section 4.4: N=1 is set on the first packet of a coded video
+  # sequence only, so the temporal unit that starts with it has lost nothing.
+  defp resolve_sequence_gap(state, %{n: 1}, _timestamp) do
+    %{reset_depayloader(state) | sequence_gap?: false}
+  end
+
+  defp resolve_sequence_gap(state, _av1_payload, timestamp) do
+    discard_temporal_unit(state, timestamp)
+  end
+
+  defp discard_temporal_unit(state, timestamp) do
+    state = state |> handle_packet_loss() |> reset_depayloader()
+    %{state | damaged_timestamp: timestamp, sequence_gap?: false}
   end
 
   # =============================================================================
@@ -279,32 +380,21 @@ defmodule Membrane.RTP.AV1.Depayloader do
   # Main Depayloading Logic
   # =============================================================================
 
-  defp do_depayload(state, av1_payload, timestamp, marker, pts) do
-    case split_obu_elements(av1_payload.payload, av1_payload.w) do
-      {:ok, elements} ->
-        packet = classify_obu_elements(elements, av1_payload)
-        log_packet_debug(state, av1_payload, packet, timestamp, marker)
+  defp do_depayload(state, av1_payload, elements, timestamp, marker, pts) do
+    packet = classify_obu_elements(elements, av1_payload)
+    log_packet_debug(state, av1_payload, packet, timestamp, marker)
 
-        {bootstrap_events, state} = maybe_bootstrap_keyframe_request(state)
+    {bootstrap_events, state} = maybe_bootstrap_keyframe_request(state)
 
-        {emit_actions, state} =
-          state
-          |> handle_n_bit(av1_payload, packet.obus, timestamp)
-          |> handle_continuation(packet, timestamp)
-          |> append_obus(timestamp, packet.obus, pts)
-          |> handle_trailing_fragment(packet, timestamp, pts)
-          |> maybe_emit_temporal_unit(marker)
+    {emit_actions, state} =
+      state
+      |> handle_n_bit(av1_payload, packet.obus, timestamp)
+      |> handle_continuation(packet, timestamp)
+      |> append_obus(timestamp, packet.obus, pts)
+      |> handle_trailing_fragment(packet, timestamp, pts)
+      |> maybe_emit_temporal_unit(marker)
 
-        {bootstrap_events ++ emit_actions, state}
-
-      {:error, reason} ->
-        Membrane.Logger.warning("""
-        Couldn't split AV1 payload into OBU elements, reason: #{inspect(reason)}.
-        Resetting depayloader state.
-        """)
-
-        {[], reset_depayloader(state)}
-    end
+    {bootstrap_events ++ emit_actions, state}
   end
 
   # Some publishers (notably OBS + libaom) join mid-sequence: their first RTP

@@ -58,7 +58,6 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
     `:max_fragments` pieces, `:none` keeps every OBU whole
   - `:max_obus` - default `6`
   - `:max_fragments` - default `4`
-  - `:every_packet` - a predicate; only packings whose packets all satisfy it are generated
   - the options of `obu/1` and of `Packetizer.build/2`
   """
   @spec temporal_unit(keyword()) :: StreamData.t(temporal_unit())
@@ -69,7 +68,7 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
 
   @doc """
   Generates consecutive temporal units with increasing timestamps and one
-  continuous run of sequence numbers.
+  continuous run of sequence numbers, which often wraps around.
 
   Takes the options of `temporal_unit/1` and `:max_temporal_units` (default `4`).
   """
@@ -79,7 +78,7 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
 
     gen all(
           packings <- list_of(packing(opts), min_length: 1, max_length: max_temporal_units),
-          first_sequence_number <- integer(0..65_535)
+          first_sequence_number <- one_of([integer(0..65_535), integer(65_520..65_535)])
         ) do
       {units, _next_sequence_number} =
         packings
@@ -102,10 +101,10 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
   Generates a stream from which one packet is missing.
 
   Returns the complete temporal units, the lost packet and the packets that
-  arrive, in sending order.
+  arrive, in sending order. The first packet of the stream is never the lost
+  one, because a receiver cannot notice that loss.
 
-  Takes the options of `stream/1` and `:lose`, a predicate that says which
-  packets may be the lost one (default: any).
+  Takes the options of `stream/1`.
   """
   @spec stream_with_one_loss(keyword()) ::
           StreamData.t(%{
@@ -114,22 +113,13 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
             received: [Packetizer.packet()]
           })
   def stream_with_one_loss(opts \\ []) do
-    may_be_lost? = Keyword.get(opts, :lose, fn _packet -> true end)
     all_packets = fn units -> Enum.flat_map(units, & &1.packets) end
-
-    streams =
-      filter(
-        stream(opts),
-        &Enum.any?(all_packets.(&1), may_be_lost?),
-        @max_filter_attempts
-      )
+    streams = filter(stream(opts), &(length(all_packets.(&1)) >= 2), @max_filter_attempts)
 
     gen all(
           units <- streams,
           packets = all_packets.(units),
-          candidates =
-            for({packet, index} <- Enum.with_index(packets), may_be_lost?.(packet), do: index),
-          index <- member_of(candidates)
+          index <- integer(1..(length(packets) - 1))
         ) do
       %{units: units, lost: Enum.at(packets, index), received: List.delete_at(packets, index)}
     end
@@ -139,28 +129,31 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
   Generates a stream in which two neighbouring packets of one temporal unit
   arrive in the wrong order.
 
-  Returns the temporal units and the packets in arrival order. Takes the
-  options of `stream/1`.
+  Returns the temporal units, the index of the unit with the swapped packets
+  and the packets in arrival order. The first packet of the stream is never
+  one of the two, because a receiver cannot notice that it came late.
+
+  Takes the options of `stream/1`.
   """
   @spec stream_with_adjacent_swap(keyword()) ::
-          StreamData.t(%{units: [temporal_unit(), ...], received: [Packetizer.packet()]})
+          StreamData.t(%{
+            units: [temporal_unit(), ...],
+            swapped_unit: non_neg_integer(),
+            received: [Packetizer.packet()]
+          })
   def stream_with_adjacent_swap(opts \\ []) do
-    streams =
-      filter(
-        stream(opts),
-        &Enum.any?(&1, fn unit -> length(unit.packets) >= 2 end),
-        @max_filter_attempts
-      )
+    swap_positions = fn units ->
+      for {unit, unit_index} <- Enum.with_index(units),
+          packet_index <- 0..(length(unit.packets) - 2)//1,
+          {unit_index, packet_index} != {0, 0},
+          do: {unit_index, packet_index}
+    end
+
+    streams = filter(stream(opts), &(swap_positions.(&1) != []), @max_filter_attempts)
 
     gen all(
           units <- streams,
-          positions =
-            for(
-              {unit, unit_index} <- Enum.with_index(units),
-              packet_index <- 0..(length(unit.packets) - 2)//1,
-              do: {unit_index, packet_index}
-            ),
-          {swapped_unit, swapped_packet} <- member_of(positions)
+          {swapped_unit, swapped_packet} <- member_of(swap_positions.(units))
         ) do
       received =
         units
@@ -170,7 +163,7 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
           {unit, _unit_index} -> unit.packets
         end)
 
-      %{units: units, received: received}
+      %{units: units, swapped_unit: swapped_unit, received: received}
     end
   end
 
@@ -271,22 +264,13 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
     max_obus = Keyword.get(opts, :max_obus, 6)
     max_fragments = Keyword.get(opts, :max_fragments, 4)
 
-    generator =
-      gen all(
-            obus <- list_of(obu(opts), min_length: 1, max_length: max_obus),
-            entries <- fixed_list(Enum.map(obus, &entry(&1, fragmentation, max_fragments))),
-            drafts = Packetizer.group(entries),
-            length_prefix_all <- list_of(weighted_boolean(1, 3), length: length(drafts))
-          ) do
-        %{obus: obus, drafts: drafts, length_prefix_all: length_prefix_all}
-      end
-
-    case Keyword.fetch(opts, :every_packet) do
-      {:ok, predicate} ->
-        filter(generator, &Enum.all?(build(&1, []).packets, predicate), @max_filter_attempts)
-
-      :error ->
-        generator
+    gen all(
+          obus <- list_of(obu(opts), min_length: 1, max_length: max_obus),
+          entries <- fixed_list(Enum.map(obus, &entry(&1, fragmentation, max_fragments))),
+          drafts = Packetizer.group(entries),
+          length_prefix_all <- list_of(weighted_boolean(1, 3), length: length(drafts))
+        ) do
+      %{obus: obus, drafts: drafts, length_prefix_all: length_prefix_all}
     end
   end
 

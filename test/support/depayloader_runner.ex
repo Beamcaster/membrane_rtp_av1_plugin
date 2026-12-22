@@ -10,7 +10,7 @@ defmodule Membrane.RTP.AV1.TestSupport.DepayloaderRunner do
   alias Membrane.RTP.AV1.TestSupport.Packetizer
 
   @telemetry_prefix [:membrane_rtp_av1, :depayloader]
-  @telemetry_events [:fragment_dropped, :keyframe_requested]
+  @telemetry_events [:fragment_dropped, :keyframe_requested, :packet_loss]
 
   @typedoc """
   Outcome of a run.
@@ -18,14 +18,14 @@ defmodule Membrane.RTP.AV1.TestSupport.DepayloaderRunner do
   Fields:
   - `actions` - all actions returned by the depayloader, in order
   - `payloads` - payloads of the output buffers, in order
-  - `loss_signals` - what the depayloader did to report a loss: the names of
-    `fragment_dropped` and `keyframe_requested` telemetry events it emitted
+  - `loss_signals` - what the depayloader did to report a loss: the names of the
+    `fragment_dropped`, `keyframe_requested` and `packet_loss` telemetry events it emitted
   - `state` - the depayloader state after the last packet
   """
   @type result :: %{
           actions: [tuple()],
           payloads: [binary()],
-          loss_signals: [:fragment_dropped | :keyframe_requested],
+          loss_signals: [:fragment_dropped | :keyframe_requested | :packet_loss],
           state: State.t()
         }
 
