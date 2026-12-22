@@ -7,8 +7,38 @@ Two claims about `Membrane.RTP.AV1.Depayloader` were checked with tests. Both
 are confirmed. The tests also found one bug the claims did not mention and one
 further consequence of the second claim.
 
-No depayloader logic was changed. The only edit to `lib/` is the pin operator
-in bitstring sizes, which Elixir 1.20 requires.
+The findings below describe the depayloader as it was at that commit, and the
+line numbers refer to it. The section "Status after the fixes" says what has
+changed since.
+
+## Status after the fixes
+
+| Finding | Status | Commit |
+|---|---|---|
+| Claim 1: a Z=1 packet is taken as one fragment | Fixed | `461e6c0` |
+| A first fragment in a W=0 packet is taken as a complete OBU | Fixed | `461e6c0` |
+| Claim 2a: a lost middle fragment yields a corrupt OBU | Fixed | `d615be4` |
+| A unit that lost a packet of whole OBUs is output anyway | Fixed | `d615be4` |
+| Claim 2b: `max_reorder_buffer` is never used | Open | |
+
+- `461e6c0` splits the payload into OBU elements by W alone, then applies Z to
+  the first element and Y to the last. A packet whose element lengths do not
+  fit its payload is dropped.
+- `d615be4` tracks RTP sequence numbers. After a gap the temporal unit of the
+  next packet is discarded, unless its first packet has N=1. A packet that
+  arrives late or twice is dropped. A new `packet_loss` telemetry event reports
+  the gap, and the existing keyframe handling for packet loss applies.
+- All tests pass and none is tagged `:known_bug` any more. The loss tests now
+  state the exact output for any valid packing.
+- `max_reorder_buffer` is still declared and still unused. The depayloader does
+  not reorder: it relies on a jitter buffer upstream and drops late packets.
+
+Two limits remain by design:
+
+- When the last packet of a unit is lost, the following unit is dropped too,
+  unless it starts with N=1. Nothing in the packets tells a receiver whether
+  that unit lost its first packets.
+- A loss before the first packet the depayloader ever sees cannot be noticed.
 
 ## Summary
 
@@ -32,11 +62,8 @@ in bitstring sizes, which Elixir 1.20 requires.
 - `test/reference_packetizer_test.exs` checks the packetizer against bytes
   worked out by hand.
 
-Tests that assert the correct behaviour and fail today are tagged `:known_bug`.
-
-- `mix test` runs everything: 181 of 192 pass, 11 fail.
-- `mix test --exclude known_bug` is green.
-- `mix test --only known_bug` runs the 11 failing tests.
+Before the fixes, tests that asserted the correct behaviour and failed were
+tagged `:known_bug`: 11 of 192 tests failed, all of them tagged.
 
 A calibration property passes: without fragmentation, every temporal unit
 comes out unchanged for any W. So the failures below are not caused by the
@@ -172,7 +199,7 @@ position on whether the depayloader should reorder; in a Membrane pipeline the
 jitter buffer upstream does that. The test has to be removed or rewritten once
 the option is used or dropped.
 
-## Failing tests
+## Tests that failed before the fixes
 
 `test/depayloader_reassembly_property_test.exs`:
 
