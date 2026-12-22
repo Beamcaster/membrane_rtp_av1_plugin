@@ -104,11 +104,6 @@ defmodule Membrane.RTP.AV1.Depayloader do
   )
 
   def_options(
-    max_reorder_buffer: [
-      spec: pos_integer(),
-      default: 10,
-      description: "Maximum packets to buffer for reordering per RTP timestamp"
-    ],
     require_sequence_header: [
       spec: boolean(),
       default: true,
@@ -135,7 +130,6 @@ defmodule Membrane.RTP.AV1.Depayloader do
             last_sequence_number: 0..65_535 | nil,
             sequence_gap?: boolean(),
             damaged_timestamp: non_neg_integer() | nil,
-            max_reorder_buffer: pos_integer(),
             require_sequence_header: boolean(),
             stream_format_sent: boolean(),
             cached_sequence_header: binary() | nil,
@@ -163,7 +157,6 @@ defmodule Membrane.RTP.AV1.Depayloader do
       sequence_gap?: false,
       damaged_timestamp: nil,
       # Configuration
-      max_reorder_buffer: 10,
       require_sequence_header: true,
       # Stream format tracking
       stream_format_sent: false,
@@ -204,7 +197,6 @@ defmodule Membrane.RTP.AV1.Depayloader do
   @impl true
   def handle_init(_ctx, opts) do
     state = %State{
-      max_reorder_buffer: opts.max_reorder_buffer,
       require_sequence_header: opts.require_sequence_header
     }
 

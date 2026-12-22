@@ -205,8 +205,7 @@ defmodule Membrane.RTP.AV1.Depayloader.GStreamerTest do
 
   defp init_depayloader do
     %State{
-      require_sequence_header: true,
-      max_reorder_buffer: 10
+      require_sequence_header: true
     }
   end
 
