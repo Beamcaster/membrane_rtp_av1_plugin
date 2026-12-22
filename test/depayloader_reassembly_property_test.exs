@@ -73,8 +73,8 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
 
     property "a length field before the only element is not part of the OBU" do
       check all(
-              unit <- Generators.fragmented_obu_then_obus(followers: 0..0),
-              Enum.any?(unit.packets, &(&1.z == 1 and &1.w == 0)),
+              unit <-
+                Generators.fragmented_obu_then_obus(followers: 0..0, length_prefix_last: :always),
               max_runs: 500
             ) do
         assert DepayloaderRunner.run(unit.packets).payloads == [unit.expected]

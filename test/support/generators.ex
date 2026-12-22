@@ -182,7 +182,8 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
   ## Options
 
   - `:followers` - range for the number of OBUs after the fragmented one, default `1..2`
-  - `:length_prefix_last` - `:sometimes` (default) lets the last packet use W=0, `:never` does not
+  - `:length_prefix_last` - whether the last packet uses W=0: `:sometimes` (default),
+    `:always` or `:never`
   - `:max_fragments` - default `4`
   """
   @spec fragmented_obu_then_obus(keyword()) :: StreamData.t(temporal_unit())
@@ -193,6 +194,7 @@ defmodule Membrane.RTP.AV1.TestSupport.Generators do
     length_prefix_last =
       case Keyword.get(opts, :length_prefix_last, :sometimes) do
         :sometimes -> boolean()
+        :always -> constant(true)
         :never -> constant(false)
       end
 
