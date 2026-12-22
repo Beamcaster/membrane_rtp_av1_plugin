@@ -19,7 +19,7 @@ changed since.
 | A first fragment in a W=0 packet is taken as a complete OBU | Fixed | `461e6c0` |
 | Claim 2a: a lost middle fragment yields a corrupt OBU | Fixed | `d615be4` |
 | A unit that lost a packet of whole OBUs is output anyway | Fixed | `d615be4` |
-| Claim 2b: `max_reorder_buffer` is never used | Open | |
+| Claim 2b: `max_reorder_buffer` is never used | Option removed | `e2820d5` |
 
 - `461e6c0` splits the payload into OBU elements by W alone, then applies Z to
   the first element and Y to the last. A packet whose element lengths do not
@@ -30,8 +30,9 @@ changed since.
   the gap, and the existing keyframe handling for packet loss applies.
 - All tests pass and none is tagged `:known_bug` any more. The loss tests now
   state the exact output for any valid packing.
-- `max_reorder_buffer` is still declared and still unused. The depayloader does
-  not reorder: it relies on a jitter buffer upstream and drops late packets.
+- `e2820d5` removes the `max_reorder_buffer` option. The depayloader does not
+  reorder: it relies on a jitter buffer upstream and drops late packets.
+  Callers that pass the option have to stop doing so.
 
 Two limits remain by design:
 
@@ -194,10 +195,8 @@ In a sample of 20000 such streams the result was identical for the three
 values every time, and the output never equalled the in-order output. A loss
 signal fired in 11006 cases.
 
-This property passes because it records current behaviour. It takes no
-position on whether the depayloader should reorder; in a Membrane pipeline the
-jitter buffer upstream does that. The test has to be removed or rewritten once
-the option is used or dropped.
+This property recorded the behaviour at the time. It was removed together with
+the option.
 
 ## Tests that failed before the fixes
 
