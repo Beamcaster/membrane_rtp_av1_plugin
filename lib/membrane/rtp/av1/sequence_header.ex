@@ -101,7 +101,7 @@ defmodule Membrane.RTP.AV1.SequenceHeader do
     case read_leb128(rest) do
       {:ok, size, after_size} ->
         case after_size do
-          <<obu_payload::binary-size(size), tail::binary>> -> {:ok, obu_payload, tail}
+          <<obu_payload::binary-size(^size), tail::binary>> -> {:ok, obu_payload, tail}
           _ -> :error
         end
 
@@ -262,7 +262,7 @@ defmodule Membrane.RTP.AV1.SequenceHeader do
 
   defp take_bits({offset, binary}, count) do
     if offset + count > bit_size(binary), do: throw(:short)
-    <<_::size(offset), value::size(count), _::bitstring>> = binary
+    <<_::size(^offset), value::size(^count), _::bitstring>> = binary
     {value, {offset + count, binary}}
   end
 end
