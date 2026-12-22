@@ -7,7 +7,7 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Membrane.RTP.AV1.TestSupport.{DepayloaderRunner, Generators, PacketShapes, Packetizer}
+  alias Membrane.RTP.AV1.TestSupport.{DepayloaderRunner, Generators, Packetizer}
 
   @moduletag :capture_log
 
@@ -40,8 +40,6 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
   # RFC 9628 section 4.4: Z describes the first OBU element only, and W gives
   # the number of OBU elements in the packet.
   describe "a Z=1 packet with a length field or further OBU elements" do
-    @describetag :known_bug
-
     test "the end of one OBU and the OBU after it come out as two OBUs" do
       frame = %{type: 6, extension: nil, has_size?: false, payload: <<1, 2, 3, 4>>}
       frame_header = %{type: 3, extension: nil, has_size?: false, payload: <<9>>}
@@ -98,8 +96,6 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
   # RFC 9628 section 4.4: with W=0 every OBU element has a length field, also
   # a last element that is a fragment continued in the next packet (Y=1).
   describe "a first fragment in a W=0 packet" do
-    @describetag :known_bug
-
     test "is joined with its continuation" do
       frame = %{type: 6, extension: nil, has_size?: false, payload: <<1, 2, 3, 4>>}
 
@@ -125,18 +121,24 @@ defmodule Membrane.RTP.AV1.Depayloader.ReassemblyPropertyTest do
     end
   end
 
-  describe "any valid packing" do
-    @tag :known_bug
-    property "yields every temporal unit as it went in" do
-      check all(units <- Generators.stream(), max_runs: 500) do
-        packets = Enum.flat_map(units, & &1.packets)
+  describe "a packet with an element length that exceeds its payload" do
+    test "produces no output" do
+      frame = %{type: 6, extension: nil, has_size?: false, payload: <<1, 2, 3, 4>>}
 
-        assert DepayloaderRunner.run(packets).payloads == Enum.map(units, & &1.expected)
+      [packet] =
+        [%{fragments: [Packetizer.serialize_obu(frame)], new_packet_after?: true}]
+        |> Packetizer.group()
+        |> Packetizer.build()
+
+      for payload <- [<<0x20, 9, 0x30, 1>>, <<0x00, 9, 0x30, 1>>, <<0x20, 0x80>>] do
+        assert DepayloaderRunner.run([%{packet | payload: payload}]).payloads == []
       end
     end
+  end
 
-    property "yields every temporal unit when neither failing packet shape occurs" do
-      check all(units <- Generators.stream(every_packet: &PacketShapes.plain?/1), max_runs: 500) do
+  describe "any valid packing" do
+    property "yields every temporal unit as it went in" do
+      check all(units <- Generators.stream(), max_runs: 500) do
         packets = Enum.flat_map(units, & &1.packets)
 
         assert DepayloaderRunner.run(packets).payloads == Enum.map(units, & &1.expected)

@@ -228,16 +228,13 @@ defmodule Membrane.RTP.AV1.Depayloader do
   # Debug Logging
   # =============================================================================
 
-  defp log_packet_debug(state, av1_payload, extracted_obus, timestamp, marker) do
-    # Use extracted OBUs for accurate OBU type detection
-    obu_types = list_obu_types(extracted_obus)
-
+  defp log_packet_debug(state, av1_payload, packet, timestamp, marker) do
     Membrane.Logger.debug("""
     RTP packet received:
     - Timestamp: #{timestamp}
     - Marker: #{marker}
     - Z=#{av1_payload.z}, Y=#{av1_payload.y}, W=#{av1_payload.w}, N=#{av1_payload.n}
-    - OBU types: #{inspect(obu_types)}
+    - OBU types: #{inspect(list_obu_types(packet))}
     - Cached seq header: #{state.cached_sequence_header != nil} (gen #{state.sequence_header_generation})
     - Waiting for keyframe: #{state.waiting_for_keyframe}
     - Waiting for seq header: #{state.waiting_for_sequence_header}
@@ -248,47 +245,23 @@ defmodule Membrane.RTP.AV1.Depayloader do
     # Drops to debug once SH is cached.
     if state.cached_sequence_header == nil and rem(state.sh_drop_counter + 1, 30) == 0 do
       Membrane.Logger.info(
-        "[av1-depay-stalled] Z=#{av1_payload.z} Y=#{av1_payload.y} W=#{av1_payload.w} N=#{av1_payload.n} obus=#{inspect(obu_types)} payload_size=#{byte_size(av1_payload.payload)}"
+        "[av1-depay-stalled] Z=#{av1_payload.z} Y=#{av1_payload.y} W=#{av1_payload.w} N=#{av1_payload.n} obus=#{inspect(list_obu_types(packet))} payload_size=#{byte_size(av1_payload.payload)}"
       )
     end
   end
 
-  # List OBU types from extracted OBUs (either list, fragment, or both)
-  defp list_obu_types({:obus, obu_list}) do
-    Enum.map(obu_list, &get_obu_type_from_binary/1)
-    |> Enum.map(&obu_type_name/1)
-  end
+  defp list_obu_types(packet) do
+    continuation = if packet.continuation, do: ["CONTINUATION"], else: []
+    fragment = if packet.fragment, do: ["FRAGMENT"], else: []
+    obu_types = Enum.map(packet.obus, &(&1 |> get_obu_type_from_binary() |> obu_type_name()))
 
-  defp list_obu_types({:fragment, _binary}) do
-    ["FRAGMENT"]
-  end
-
-  defp list_obu_types({:obus_and_fragment, obu_list, _fragment}) do
-    obu_types =
-      Enum.map(obu_list, &get_obu_type_from_binary/1)
-      |> Enum.map(&obu_type_name/1)
-
-    obu_types ++ ["FRAGMENT"]
-  end
-
-  defp list_obu_types({:fragment_and_obus, _fragment, obu_list}) do
-    obu_types =
-      Enum.map(obu_list, &get_obu_type_from_binary/1)
-      |> Enum.map(&obu_type_name/1)
-
-    ["FRAGMENT" | obu_types]
-  end
-
-  defp list_obu_types({:fragment_and_obus_and_fragment, _fragment, obu_list, _trailing}) do
-    obu_types =
-      Enum.map(obu_list, &get_obu_type_from_binary/1)
-      |> Enum.map(&obu_type_name/1)
-
-    ["FRAGMENT" | obu_types] ++ ["FRAGMENT"]
+    continuation ++ obu_types ++ fragment
   end
 
   # Get OBU type from first byte of OBU binary
-  defp get_obu_type_from_binary(<<_forbidden::1, obu_type::4, _rest_bits::3, _::binary>>), do: obu_type
+  defp get_obu_type_from_binary(<<_forbidden::1, obu_type::4, _rest_bits::3, _::binary>>),
+    do: obu_type
+
   defp get_obu_type_from_binary(_), do: -1
 
   defp obu_type_name(@obu_sequence_header), do: "SEQUENCE_HEADER"
@@ -307,43 +280,37 @@ defmodule Membrane.RTP.AV1.Depayloader do
   # =============================================================================
 
   defp do_depayload(state, av1_payload, timestamp, marker, pts) do
-    # Step 1: Extract raw OBUs from RTP payload based on W field
-    # RFC 9628 §4.3: W determines how OBUs are packed with LEB128 length prefixes
-    raw_obus = extract_obus_from_rtp_payload(av1_payload)
+    case split_obu_elements(av1_payload.payload, av1_payload.w) do
+      {:ok, elements} ->
+        packet = classify_obu_elements(elements, av1_payload)
+        log_packet_debug(state, av1_payload, packet, timestamp, marker)
 
-    # Debug logging with extracted OBUs (correct types after LEB128 stripping)
-    log_packet_debug(state, av1_payload, raw_obus, timestamp, marker)
+        {bootstrap_events, state} = maybe_bootstrap_keyframe_request(state)
 
-    # Some publishers (notably OBS + libaom) join mid-sequence: their first
-    # RTP packet is a middle/last OBU fragment (Z=1) with N=0, so we have no
-    # cached sequence header and no buffered first fragment to reassemble.
-    # The orphan-fragment branches drop the packet silently, but at startup
-    # handle_packet_loss/1 can't escalate to a PLI request (it only does so
-    # if keyframe_established was true). Request a keyframe up front whenever
-    # we have nothing cached yet — the upstream WHIP publisher will respond
-    # with a keyframe + sequence header, unblocking the depayloader.
-    {bootstrap_events, state} = maybe_bootstrap_keyframe_request(state)
+        {emit_actions, state} =
+          state
+          |> handle_n_bit(av1_payload, packet.obus, timestamp)
+          |> handle_continuation(packet, timestamp)
+          |> append_obus(timestamp, packet.obus, pts)
+          |> handle_trailing_fragment(packet, timestamp, pts)
+          |> maybe_emit_temporal_unit(marker)
 
-    # Step 2: Handle N bit (new coded video sequence signal)
-    # Per spec section 4.4: N=1 means first packet of coded video sequence
-    state = handle_n_bit(state, av1_payload, raw_obus, timestamp)
+        {bootstrap_events ++ emit_actions, state}
 
-    # Step 3: Handle OBU fragmentation using Z/Y bits
-    # Z=0,Y=0: Complete OBU(s)
-    # Z=0,Y=1: First fragment
-    # Z=1,Y=0: Last fragment
-    # Z=1,Y=1: Middle fragment
-    state = handle_obu_fragments(state, av1_payload, raw_obus, timestamp, pts)
+      {:error, reason} ->
+        Membrane.Logger.warning("""
+        Couldn't split AV1 payload into OBU elements, reason: #{inspect(reason)}.
+        Resetting depayloader state.
+        """)
 
-    # Step 4: Check if we have a complete temporal unit (marker bit set)
-    # Note: we use state.current_pts (captured from first packet) not the passed pts
-    {emit_actions, state} = maybe_emit_temporal_unit(state, marker)
-    {bootstrap_events ++ emit_actions, state}
+        {[], reset_depayloader(state)}
+    end
   end
 
-  # Bootstrap PLI: request a keyframe if we have never seen a sequence header
-  # and aren't already waiting for one. Idempotent — once waiting_for_keyframe
-  # is set we don't spam more events.
+  # Some publishers (notably OBS + libaom) join mid-sequence: their first RTP
+  # packet is a middle or last OBU fragment, so there is no sequence header and
+  # no first fragment. Request a keyframe up front while nothing is cached.
+  # Idempotent: once waiting_for_keyframe is set no more events are sent.
   defp maybe_bootstrap_keyframe_request(state) do
     if state.cached_sequence_header == nil and not state.waiting_for_keyframe do
       Membrane.Logger.info(
@@ -359,188 +326,73 @@ defmodule Membrane.RTP.AV1.Depayloader do
     end
   end
 
-  # -----------------------------------------------------------------------------
-  # W-Field Aware OBU Extraction (RFC 9628 §4.3)
-  # -----------------------------------------------------------------------------
+  # RFC 9628 section 4.4: W is the number of OBU elements in the packet. With W=0
+  # every element is preceded by its length, otherwise the last one is not.
+  defp split_obu_elements(payload, 0), do: split_length_prefixed_elements(payload, [])
+  defp split_obu_elements(payload, w), do: split_counted_elements(payload, w, [])
 
-  # Extract individual OBUs from RTP payload based on W field
-  # Returns:
-  #   {:obus, [obu1, obu2, ...]} - Complete OBUs as a list (boundaries preserved)
-  #   {:fragment, binary} - Fragment data (single partial OBU element)
-  #   {:obus_and_fragment, [complete_obus], fragment} - Complete OBUs followed by trailing fragment (Y=1)
-  #   {:fragment_and_obus, fragment, [complete_obus]} - Leading continuation fragment followed by complete OBUs (Z=1)
-  #   {:fragment_and_obus_and_fragment, fragment, [complete_obus], trailing_fragment} - Leading continuation
-  #   fragment followed by complete OBUs and a trailing fragment (Z=1, Y=1)
-  #
-  # W=0: All OBUs have LEB128 length prefix
-  # W=1-3: That many OBUs, all but last have LEB128 length prefix
-  #
-  # RFC 9628 §4.3.2:
-  # - Z=1: First OBU element is continuation of previous packet's fragment
-  # - Y=1: Last OBU element will continue in next packet
-  # When Y=1, there may be complete OBUs BEFORE the trailing fragment!
-  defp extract_obus_from_rtp_payload(%{w: w, z: z, y: y, payload: payload}) do
-    result =
-      cond do
-        z == 1 ->
-          extract_obus_with_leading_fragment(payload, w, y)
+  defp split_length_prefixed_elements(<<>>, elements), do: {:ok, Enum.reverse(elements)}
 
-        # Y=1, Z=0: Last OBU continues in next packet, but preceding OBUs are complete
-        # We need to extract complete OBUs and identify the trailing fragment
-        y == 1 and z == 0 ->
-          extract_obus_with_trailing_fragment(payload, w)
+  defp split_length_prefixed_elements(data, elements) do
+    with {:ok, element, rest} <- read_length_prefixed_element(data) do
+      split_length_prefixed_elements(rest, [element | elements])
+    end
+  end
 
-        # Z=0, Y=0: All OBU elements are complete in this packet.
-        w in 0..3 ->
-          {:obus, extract_obu_elements(payload, w)}
+  defp split_counted_elements(data, 1, elements), do: {:ok, Enum.reverse([data | elements])}
 
-        true ->
-          # Fallback: treat as single OBU
-          {:obus, [payload]}
+  defp split_counted_elements(data, remaining, elements) do
+    with {:ok, element, rest} <- read_length_prefixed_element(data) do
+      split_counted_elements(rest, remaining - 1, [element | elements])
+    end
+  end
+
+  defp read_length_prefixed_element(data) do
+    with {:ok, leb_size, length} <- LEB128.read(data),
+         <<_leb::binary-size(^leb_size), element::binary-size(^length), rest::binary>> <- data do
+      {:ok, element, rest}
+    else
+      _other -> {:error, :invalid_obu_element_length}
+    end
+  end
+
+  # RFC 9628 section 4.4: Z marks the first OBU element as the continuation of an
+  # OBU from the previous packet, Y marks the last one as continued in the next.
+  defp classify_obu_elements(elements, %{z: z, y: y}) do
+    {continuation, elements} =
+      case {z, elements} do
+        {1, [first | rest]} -> {first, rest}
+        _other -> {nil, elements}
       end
 
-    # Normalize OBUs to have size fields for proper parsing later
-    # This prevents false OBU header detection in analyze_temporal_unit
-    normalize_extracted_obus(result)
-  end
+    {obus, fragment} =
+      case {y, Enum.split(elements, -1)} do
+        {1, {whole, [last]}} -> {whole, last}
+        _other -> {elements, nil}
+      end
 
-  # Normalize extracted OBUs to ensure they have size fields
-  defp normalize_extracted_obus({:obus, obus}) do
-    {:obus, ensure_obus_have_size_fields(obus)}
-  end
-
-  defp normalize_extracted_obus({:fragment, fragment}) do
-    # Fragments are partial OBUs - we'll normalize when complete
-    {:fragment, fragment}
-  end
-
-  defp normalize_extracted_obus({:obus_and_fragment, obus, fragment}) do
-    {:obus_and_fragment, ensure_obus_have_size_fields(obus), fragment}
-  end
-
-  defp normalize_extracted_obus({:fragment_and_obus, fragment, obus}) do
-    {:fragment_and_obus, fragment, ensure_obus_have_size_fields(obus)}
-  end
-
-  defp normalize_extracted_obus({:fragment_and_obus_and_fragment, fragment, obus, trailing}) do
-    {:fragment_and_obus_and_fragment, fragment, ensure_obus_have_size_fields(obus), trailing}
-  end
-
-  defp extract_obus_with_leading_fragment(payload, w, y) do
-    case extract_obu_elements(payload, w) do
-      [] ->
-        {:fragment, payload}
-
-      [fragment] ->
-        {:fragment, fragment}
-
-      [fragment | rest] when y == 0 ->
-        {:fragment_and_obus, fragment, rest}
-
-      [fragment | rest] ->
-        {complete_obus, [trailing_fragment]} = Enum.split(rest, length(rest) - 1)
-        {:fragment_and_obus_and_fragment, fragment, complete_obus, trailing_fragment}
-    end
-  end
-
-  # Extract complete OBUs when Y=1 (last OBU is a fragment)
-  # Returns {:obus_and_fragment, [complete_obus], fragment} or {:fragment, binary}
-  defp extract_obus_with_trailing_fragment(payload, w) do
-    case extract_obu_elements(payload, w) do
-      [] ->
-        {:fragment, payload}
-
-      [fragment] ->
-        {:fragment, fragment}
-
-      obus ->
-        {complete_obus, [fragment]} = Enum.split(obus, length(obus) - 1)
-        {:obus_and_fragment, complete_obus, fragment}
-    end
-  end
-
-  defp extract_obu_elements(payload, 0), do: extract_length_prefixed_obus(payload, [])
-  defp extract_obu_elements(payload, 1), do: [payload]
-  defp extract_obu_elements(payload, w) when w in 2..3, do: extract_w_obus(payload, w, [])
-  defp extract_obu_elements(payload, _w), do: [payload]
-
-  # Extract OBUs in W=0 (length-prefixed) format
-  # Each OBU is preceded by LEB128 length
-  defp extract_length_prefixed_obus(<<>>, acc), do: Enum.reverse(acc)
-
-  defp extract_length_prefixed_obus(data, acc) do
-    case LEB128.read(data) do
-      {:ok, leb_size, obu_length} ->
-        # Skip past LEB128 bytes and extract OBU
-        <<_leb::binary-size(^leb_size), rest::binary>> = data
-
-        if obu_length <= byte_size(rest) do
-          <<obu::binary-size(^obu_length), remaining::binary>> = rest
-          extract_length_prefixed_obus(remaining, [obu | acc])
-        else
-          # Truncated OBU - take what's available
-          Enum.reverse([rest | acc])
-        end
-
-      {:error, _} ->
-        # Can't parse LEB128 - return accumulated OBUs
-        Enum.reverse(acc)
-    end
-  end
-
-  # Extract OBUs in W=2-3 format
-  # All but last OBU have LEB128 length prefix
-  defp extract_w_obus(data, remaining_count, acc) when remaining_count <= 1 do
-    # Last OBU has no length prefix - extends to end of packet
-    Enum.reverse([data | acc])
-  end
-
-  defp extract_w_obus(<<>>, _remaining_count, acc), do: Enum.reverse(acc)
-
-  defp extract_w_obus(data, remaining_count, acc) do
-    case LEB128.read(data) do
-      {:ok, leb_size, obu_length} ->
-        <<_leb::binary-size(^leb_size), rest::binary>> = data
-
-        if obu_length <= byte_size(rest) do
-          <<obu::binary-size(^obu_length), remaining::binary>> = rest
-          extract_w_obus(remaining, remaining_count - 1, [obu | acc])
-        else
-          # Truncated - take remaining as last OBU
-          Enum.reverse([rest | acc])
-        end
-
-      {:error, _} ->
-        # Can't parse - treat remainder as last OBU
-        Enum.reverse([data | acc])
-    end
+    %{
+      z: z,
+      y: y,
+      continuation: continuation,
+      continuation_complete?: y == 0 or elements != [],
+      obus: obus |> Enum.reject(&(&1 == <<>>)) |> ensure_obus_have_size_fields(),
+      fragment: fragment
+    }
   end
 
   # -----------------------------------------------------------------------------
   # N Bit Handling (Coded Video Sequence Boundaries)
   # -----------------------------------------------------------------------------
 
-  defp handle_n_bit(state, %{n: 1}, extracted_obus, timestamp) do
+  defp handle_n_bit(state, %{n: 1}, obus, timestamp) do
     # N=1 indicates first packet of a new coded video sequence
     # Per spec: "MUST be set to 1 if the packet is the first packet of a coded video sequence"
     # A sequence header SHOULD be present in this temporal unit
 
     Membrane.Logger.debug("N=1: New coded video sequence starting at timestamp #{timestamp}")
 
-    # Extract sequence header based on format
-    # For {:obus_and_fragment, ...}, check the complete OBUs for sequence header
-    seq_header =
-      case extracted_obus do
-        {:obus, obu_list} -> find_sequence_header_in_list(obu_list)
-        {:obus_and_fragment, obu_list, _fragment} -> find_sequence_header_in_list(obu_list)
-        {:fragment_and_obus, _fragment, obu_list} -> find_sequence_header_in_list(obu_list)
-        {:fragment_and_obus_and_fragment, _fragment, obu_list, _trailing} ->
-          find_sequence_header_in_list(obu_list)
-
-        {:fragment, _binary} -> nil
-      end
-
-    case seq_header do
+    case find_sequence_header_in_list(obus) do
       nil ->
         # Sequence header not in this packet - might be in next packet of same TU
         # Or encoder might be sending it separately (less common)
@@ -555,7 +407,7 @@ defmodule Membrane.RTP.AV1.Depayloader do
     end
   end
 
-  defp handle_n_bit(state, _av1_payload, _extracted_obus, _timestamp), do: state
+  defp handle_n_bit(state, _av1_payload, _obus, _timestamp), do: state
 
   # Find sequence header in list of OBUs by checking OBU type byte
   # OBU header: 0|type(4)|extension(1)|has_size(1)|reserved(1)
@@ -674,79 +526,61 @@ defmodule Membrane.RTP.AV1.Depayloader do
   # OBU Fragment Handling (Z/Y Bits)
   # -----------------------------------------------------------------------------
 
-  # extracted_obus can include complete OBUs plus leading/trailing fragments depending on Z/Y.
-  defp handle_obu_fragments(state, av1_payload, extracted_obus, timestamp, pts) do
-    case {av1_payload.z, av1_payload.y, state.current_obu_fragment} do
-      # Z=0, Y=0: Single complete OBU (or multiple complete OBUs)
-      {0, 0, nil} ->
-        append_obus(state, timestamp, extracted_obus, pts)
+  defp handle_continuation(%State{current_obu_fragment: nil} = state, %{continuation: nil}, _ts),
+    do: state
 
-      # Z=0, Y=0: Complete OBU but we have leftover fragment (packet loss case)
-      {0, 0, _fragment} ->
-        Membrane.Logger.debug(
-          "Received complete OBU while having incomplete fragment - dropping fragment (likely packet loss)"
-        )
+  defp handle_continuation(state, %{continuation: nil} = packet, _timestamp) do
+    Membrane.Logger.debug(
+      "Received a packet with Z=0 while an OBU fragment was pending - dropping the fragment (packet loss)"
+    )
 
-        emit_fragment_dropped_telemetry(:incomplete_fragment_replaced, 0, 0)
+    reason = if packet.fragment, do: :new_fragment_started, else: :incomplete_fragment_replaced
+    emit_fragment_dropped_telemetry(reason, packet.z, packet.y)
 
-        # Packet loss detected - reset keyframe state as decoder references may be stale
-        state
-        |> handle_packet_loss()
-        |> reset_obu_fragment()
-        |> append_obus(timestamp, extracted_obus, pts)
+    state
+    |> handle_packet_loss()
+    |> reset_obu_fragment()
+  end
 
-      # Z=0, Y=1: First fragment of an OBU (possibly with complete OBUs before it)
-      {0, 1, nil} ->
-        handle_y1_packet(state, extracted_obus, timestamp, pts)
+  defp handle_continuation(
+         %State{current_obu_fragment: fragment, current_timestamp: timestamp} = state,
+         %{continuation: continuation} = packet,
+         timestamp
+       )
+       when fragment != nil do
+    if packet.continuation_complete? do
+      obu = ensure_obu_has_size_field(fragment <> continuation)
 
-      # Z=0, Y=1: First fragment but we already have one (packet loss case)
-      {0, 1, _fragment} ->
-        Membrane.Logger.debug(
-          "Received first OBU fragment while having incomplete fragment - dropping old fragment"
-        )
-
-        emit_fragment_dropped_telemetry(:new_fragment_started, 0, 1)
-
-        # Packet loss detected - reset keyframe state
-        state
-        |> handle_packet_loss()
-        |> reset_obu_fragment()
-        |> handle_y1_packet(extracted_obus, timestamp, pts)
-
-      # Z=1, Y=0: Last fragment of an OBU
-      {1, 0, fragment} when fragment != nil and timestamp == state.current_timestamp ->
-        finish_fragmented_obu(state, extracted_obus, timestamp)
-
-      # Z=1, Y=0: Last fragment but no matching first fragment
-      {1, 0, _} ->
-        Membrane.Logger.warning(
-          "Received last OBU fragment without matching first fragment - dropping (packet loss)"
-        )
-
-        emit_fragment_dropped_telemetry(:no_matching_first, 1, 0)
-
-        # Packet loss detected - reset keyframe state
-        state
-        |> handle_packet_loss()
-        |> reset_obu_fragment()
-
-      # Z=1, Y=1: Middle fragment of an OBU
-      {1, 1, fragment} when fragment != nil and timestamp == state.current_timestamp ->
-        continue_fragmented_obu(state, extracted_obus, timestamp)
-
-      # Z=1, Y=1: Middle fragment but no matching first fragment
-      {1, 1, _} ->
-        Membrane.Logger.debug(
-          "Received middle OBU fragment without matching first fragment - dropping (packet loss)"
-        )
-
-        emit_fragment_dropped_telemetry(:no_matching_first, 1, 1)
-
-        # Packet loss detected - reset keyframe state
-        state
-        |> handle_packet_loss()
-        |> reset_obu_fragment()
+      state
+      |> reset_obu_fragment()
+      |> append_obus(timestamp, [obu], state.current_pts)
+    else
+      %{state | current_obu_fragment: fragment <> continuation}
     end
+  end
+
+  defp handle_continuation(state, packet, _timestamp) do
+    if packet.y == 1 do
+      Membrane.Logger.debug(
+        "Received a middle OBU fragment without its first fragment - dropping (packet loss)"
+      )
+    else
+      Membrane.Logger.warning(
+        "Received the end of an OBU without its first fragment - dropping (packet loss)"
+      )
+    end
+
+    emit_fragment_dropped_telemetry(:no_matching_first, packet.z, packet.y)
+
+    state
+    |> handle_packet_loss()
+    |> reset_obu_fragment()
+  end
+
+  defp handle_trailing_fragment(state, %{fragment: nil}, _timestamp, _pts), do: state
+
+  defp handle_trailing_fragment(state, %{fragment: fragment}, timestamp, pts) do
+    start_obu_fragment(state, timestamp, fragment, pts)
   end
 
   # Handle packet loss by resetting keyframe state
@@ -762,61 +596,6 @@ defmodule Membrane.RTP.AV1.Depayloader do
     else
       state
     end
-  end
-
-  # Handle Y=1 packets which may have complete OBUs followed by a trailing fragment
-  defp handle_y1_packet(state, {:fragment, fragment_data}, timestamp, pts) do
-    # Pure fragment - no complete OBUs
-    start_obu_fragment(state, timestamp, fragment_data, pts)
-  end
-
-  defp handle_y1_packet(state, {:obus_and_fragment, obu_list, fragment_data}, timestamp, pts) do
-    # Complete OBUs followed by a fragment
-    # First, append the complete OBUs to the temporal unit
-    state = append_obus(state, timestamp, {:obus, obu_list}, pts)
-    # Then, start the fragment
-    start_obu_fragment(state, timestamp, fragment_data, pts)
-  end
-
-  defp handle_y1_packet(state, {:obus, obu_list}, timestamp, pts) do
-    # Edge case: Y=1 but all OBUs turned out to be complete (shouldn't happen but handle gracefully)
-    append_obus(state, timestamp, {:obus, obu_list}, pts)
-  end
-
-  defp finish_fragmented_obu(state, {:fragment, fragment_data}, timestamp) do
-    append_completed_fragment(state, timestamp, fragment_data, [])
-  end
-
-  defp finish_fragmented_obu(state, {:fragment_and_obus, fragment_data, obu_list}, timestamp) do
-    append_completed_fragment(state, timestamp, fragment_data, obu_list)
-  end
-
-  defp continue_fragmented_obu(state, {:fragment, fragment_data}, _timestamp) do
-    %{state | current_obu_fragment: state.current_obu_fragment <> fragment_data}
-  end
-
-  defp continue_fragmented_obu(
-         state,
-         {:fragment_and_obus_and_fragment, fragment_data, obu_list, trailing_fragment},
-         timestamp
-       ) do
-    pts = state.current_pts
-
-    state
-    |> append_completed_fragment(timestamp, fragment_data, obu_list)
-    |> start_obu_fragment(timestamp, trailing_fragment, pts)
-  end
-
-  defp append_completed_fragment(state, timestamp, fragment_data, obu_list) do
-    completed_obu = complete_fragmented_obu(state.current_obu_fragment, fragment_data)
-
-    state
-    |> reset_obu_fragment()
-    |> append_obus(timestamp, {:obus, [completed_obu | obu_list]}, state.current_pts)
-  end
-
-  defp complete_fragmented_obu(fragment, fragment_data) do
-    ensure_obu_has_size_field(fragment <> fragment_data)
   end
 
   defp emit_fragment_dropped_telemetry(reason, z, y) do
@@ -856,14 +635,7 @@ defmodule Membrane.RTP.AV1.Depayloader do
   # OBU Accumulation
   # -----------------------------------------------------------------------------
 
-  # Handle {:obus_and_fragment, ...} by extracting just the complete OBUs
-  # This is a defensive clause - normally handle_y1_packet processes this format
-  defp append_obus(state, timestamp, {:obus_and_fragment, obu_list, _fragment}, pts) do
-    append_obus(state, timestamp, {:obus, obu_list}, pts)
-  end
-
-  # Handle {:obus, list} format - filter and concatenate
-  defp append_obus(state, timestamp, {:obus, obu_list}, pts) do
+  defp append_obus(state, timestamp, obu_list, pts) do
     # Strip temporal delimiters - we add a canonical one at output
     # Also strip tile list OBUs per spec: "SHOULD be removed when transmitted"
     filtered_list = strip_unwanted_obus_from_list(obu_list)
