@@ -199,7 +199,7 @@ defmodule Membrane.RTP.AV1.ScalabilityStructure do
     if byte_size(rest) < num_p_diffs do
       {:error, :incomplete_picture_desc}
     else
-      <<p_diffs_bin::binary-size(num_p_diffs), rest2::binary>> = rest
+      <<p_diffs_bin::binary-size(^num_p_diffs), rest2::binary>> = rest
       p_diffs = for <<pd::8 <- p_diffs_bin>>, do: pd
 
       picture = %{
