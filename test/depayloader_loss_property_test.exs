@@ -18,6 +18,7 @@ defmodule Membrane.RTP.AV1.Depayloader.LossPropertyTest do
 
   @sequence_header %{type: 1, extension: nil, has_size?: false, payload: <<0, 0, 0, 0, 0>>}
   @key_frame %{type: 6, extension: nil, has_size?: false, payload: <<10, 11, 12>>}
+  @inter_frame %{type: 6, extension: nil, has_size?: false, payload: <<1, 2, 3>>}
 
   setup do
     Logger.put_process_level(self(), :error)
@@ -116,6 +117,69 @@ defmodule Membrane.RTP.AV1.Depayloader.LossPropertyTest do
     end
   end
 
+  describe "keyframe requests after a loss" do
+    test "one request is sent at once and is not repeated for the inter frames that follow" do
+      received =
+        key_frame_packets(timestamp: 0, first_sequence_number: 0) ++
+          inter_frame_packets(timestamp: 3000, first_sequence_number: 2) ++
+          inter_frame_packets(timestamp: 6000, first_sequence_number: 3) ++
+          inter_frame_packets(timestamp: 9000, first_sequence_number: 4)
+
+      result = run_from_start(received)
+
+      assert result.payloads == [key_frame_output()]
+      assert keyframe_requests(result) == 1
+    end
+
+    test "every outage gets its own request" do
+      received =
+        key_frame_packets(timestamp: 0, first_sequence_number: 0) ++
+          inter_frame_packets(timestamp: 3000, first_sequence_number: 2) ++
+          key_frame_packets(timestamp: 6000, first_sequence_number: 3) ++
+          inter_frame_packets(timestamp: 9000, first_sequence_number: 5)
+
+      result = run_from_start(received)
+
+      assert result.payloads == [key_frame_output(), key_frame_output()]
+      assert keyframe_requests(result) == 2
+    end
+
+    test "none is sent when the packet after the gap starts a keyframe" do
+      received =
+        key_frame_packets(timestamp: 0, first_sequence_number: 0) ++
+          key_frame_packets(timestamp: 3000, first_sequence_number: 2)
+
+      result = run_from_start(received)
+
+      assert result.payloads == [key_frame_output(), key_frame_output()]
+      assert keyframe_requests(result) == 0
+    end
+  end
+
+  describe "a stream joined in the middle" do
+    test "gets one keyframe request and then the stream format with the dimensions" do
+      received =
+        inter_frame_packets(timestamp: 0, first_sequence_number: 0) ++
+          inter_frame_packets(timestamp: 3000, first_sequence_number: 1) ++
+          key_frame_packets(timestamp: 6000, first_sequence_number: 2)
+
+      result =
+        DepayloaderRunner.run(received,
+          require_sequence_header: true,
+          stream_format_sent: false,
+          waiting_for_keyframe: false
+        )
+
+      assert result.payloads == [key_frame_output()]
+      assert keyframe_requests(result) == 1
+
+      assert [%Membrane.AV1{width: width, height: height}] =
+               for({:stream_format, {:output, format}} <- result.actions, do: format)
+
+      assert is_integer(width) and is_integer(height)
+    end
+  end
+
   describe "a sequence number that jumps far back" do
     test "is followed as a restarted sequence" do
       received =
@@ -152,6 +216,18 @@ defmodule Membrane.RTP.AV1.Depayloader.LossPropertyTest do
     |> Enum.map(&%{fragments: [Packetizer.serialize_obu(&1)], new_packet_after?: false})
     |> Packetizer.group()
     |> Packetizer.build([n: 1] ++ build_opts)
+  end
+
+  defp inter_frame_packets(build_opts) do
+    [%{fragments: [Packetizer.serialize_obu(@inter_frame)], new_packet_after?: false}]
+    |> Packetizer.group()
+    |> Packetizer.build(build_opts)
+  end
+
+  defp run_from_start(packets), do: DepayloaderRunner.run(packets, require_sequence_header: true)
+
+  defp keyframe_requests(result) do
+    Enum.count(result.actions, &match?({:event, {:input, %Membrane.KeyframeRequestEvent{}}}, &1))
   end
 
   defp key_frame_output, do: Packetizer.expected_temporal_unit([@sequence_header, @key_frame])

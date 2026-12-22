@@ -23,6 +23,8 @@
 - A lost middle fragment no longer yields an OBU joined from the fragments on
   both sides of the gap.
 - A temporal unit that lost a packet of whole OBUs is no longer output.
+- A loss after the first keyframe sends one keyframe request at once. Before,
+  the depayloader waited for a keyframe without requesting it.
 - Packets that arrive late or twice are dropped.
 - Compilation warnings on Elixir 1.20.
 

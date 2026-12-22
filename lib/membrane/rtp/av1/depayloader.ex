@@ -136,6 +136,7 @@ defmodule Membrane.RTP.AV1.Depayloader do
             cached_dimensions: %{width: pos_integer(), height: pos_integer()} | nil,
             sequence_header_generation: non_neg_integer(),
             waiting_for_keyframe: boolean(),
+            keyframe_request_due?: boolean(),
             waiting_for_sequence_header: boolean(),
             last_n_bit_timestamp: non_neg_integer() | nil,
             frames_since_sequence_header: non_neg_integer(),
@@ -170,6 +171,8 @@ defmodule Membrane.RTP.AV1.Depayloader do
       sequence_header_generation: 0,
       # True when we've requested a keyframe and are waiting for it
       waiting_for_keyframe: false,
+      # True when a loss was detected and its keyframe request is not sent yet
+      keyframe_request_due?: false,
       # True when N=1 was seen but sequence header not yet received
       waiting_for_sequence_header: false,
       # Timestamp when we last saw N=1
@@ -218,8 +221,13 @@ defmodule Membrane.RTP.AV1.Depayloader do
     rtp_timestamp = get_in(metadata, [:rtp, :timestamp]) || 0
 
     case track_sequence_number(state, get_in(metadata, [:rtp, :sequence_number])) do
-      {:ok, state} -> handle_payload(state, payload, rtp_timestamp, marker, pts)
-      {:stale, state} -> {[], state}
+      {:ok, state} ->
+        state
+        |> handle_payload(payload, rtp_timestamp, marker, pts)
+        |> send_due_keyframe_request()
+
+      {:stale, state} ->
+        {[], state}
     end
   end
 
@@ -305,7 +313,7 @@ defmodule Membrane.RTP.AV1.Depayloader do
   # RFC 9628 section 4.4: N=1 is set on the first packet of a coded video
   # sequence only, so the temporal unit that starts with it has lost nothing.
   defp resolve_sequence_gap(state, %{n: 1}, _timestamp) do
-    %{reset_depayloader(state) | sequence_gap?: false}
+    %{reset_depayloader(state) | sequence_gap?: false, keyframe_request_due?: false}
   end
 
   defp resolve_sequence_gap(state, _av1_payload, timestamp) do
@@ -401,8 +409,7 @@ defmodule Membrane.RTP.AV1.Depayloader do
 
       emit_keyframe_requested_telemetry(:bootstrap_no_sequence_header)
 
-      {[event: {:input, %Membrane.KeyframeRequestEvent{}}],
-       %{state | waiting_for_keyframe: true}}
+      {[event: {:input, %Membrane.KeyframeRequestEvent{}}], %{state | waiting_for_keyframe: true}}
     else
       {[], state}
     end
@@ -674,10 +681,30 @@ defmodule Membrane.RTP.AV1.Depayloader do
       Decoder will wait for next keyframe before accepting inter frames
       """)
 
-      %{state | keyframe_established: false, waiting_for_keyframe: true}
+      %{
+        state
+        | keyframe_established: false,
+          waiting_for_keyframe: true,
+          keyframe_request_due?: true
+      }
     else
       state
     end
+  end
+
+  # waiting_for_keyframe suppresses the requests for dropped inter frames, so
+  # the one request of an outage has to be sent when the loss is detected.
+  defp send_due_keyframe_request(
+         {actions, %State{keyframe_request_due?: true, waiting_for_keyframe: true} = state}
+       ) do
+    emit_keyframe_requested_telemetry(:packet_loss)
+
+    {[{:event, {:input, %Membrane.KeyframeRequestEvent{}}} | actions],
+     %{state | keyframe_request_due?: false}}
+  end
+
+  defp send_due_keyframe_request({actions, state}) do
+    {actions, %{state | keyframe_request_due?: false}}
   end
 
   defp emit_fragment_dropped_telemetry(reason, z, y) do
@@ -867,9 +894,9 @@ defmodule Membrane.RTP.AV1.Depayloader do
           height: state.cached_dimensions.height
         }
 
-        emit_output(temporal_unit, pts, %{state | stream_format_sent: true}, [
+        emit_output(temporal_unit, pts, %{state | stream_format_sent: true},
           stream_format: {:output, format}
-        ])
+        )
 
       true ->
         Membrane.Logger.debug(
@@ -1031,15 +1058,17 @@ defmodule Membrane.RTP.AV1.Depayloader do
 
   defp maybe_request_keyframe(state, reason, message) do
     if state.waiting_for_keyframe do
-      Membrane.Logger.debug("Skipping duplicate keyframe request while waiting for upstream keyframe")
+      Membrane.Logger.debug(
+        "Skipping duplicate keyframe request while waiting for upstream keyframe"
+      )
+
       {[], state}
     else
       Membrane.Logger.warning(message)
       emit_keyframe_requested_telemetry(reason)
 
       # Send KeyframeRequestEvent to :input pad to propagate upstream toward the source.
-      {[event: {:input, %Membrane.KeyframeRequestEvent{}}],
-       %{state | waiting_for_keyframe: true}}
+      {[event: {:input, %Membrane.KeyframeRequestEvent{}}], %{state | waiting_for_keyframe: true}}
     end
   end
 
