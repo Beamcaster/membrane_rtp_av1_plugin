@@ -1,7 +1,7 @@
 # Depayloader claims: test report
 
 Date: 2026-12-18. Code under test: `lib/membrane/rtp/av1/depayloader.ex` at
-commit `3748979` (local `main`, same tree as `github/main` at `6129ee1`).
+commit `6129ee1` (`main` of Beamcaster/membrane_rtp_av1_plugin).
 
 Two claims about `Membrane.RTP.AV1.Depayloader` were checked with tests. Both
 are confirmed. The tests also found one bug the claims did not mention and one
@@ -13,24 +13,27 @@ changed since.
 
 ## Status after the fixes
 
-| Finding | Status | Commit |
+| Finding | Status | Fixed by |
 |---|---|---|
-| Claim 1: a Z=1 packet is taken as one fragment | Fixed | `461e6c0` |
-| A first fragment in a W=0 packet is taken as a complete OBU | Fixed | `461e6c0` |
-| Claim 2a: a lost middle fragment yields a corrupt OBU | Fixed | `d615be4` |
-| A unit that lost a packet of whole OBUs is output anyway | Fixed | `d615be4` |
-| Claim 2b: `max_reorder_buffer` is never used | Option removed | `e2820d5` |
+| Claim 1: a Z=1 packet is taken as one fragment | Fixed | Reassembly commit |
+| A first fragment in a W=0 packet is taken as a complete OBU | Fixed | Reassembly commit |
+| Claim 2a: a lost middle fragment yields a corrupt OBU | Fixed | Loss commit |
+| A unit that lost a packet of whole OBUs is output anyway | Fixed | Loss commit |
+| Claim 2b: `max_reorder_buffer` is never used | Option removed | Option commit |
 
-- `461e6c0` splits the payload into OBU elements by W alone, then applies Z to
+- The reassembly commit, "Split RTP payloads into OBU elements before applying
+  Z and Y", splits the payload into OBU elements by W alone, then applies Z to
   the first element and Y to the last. A packet whose element lengths do not
   fit its payload is dropped.
-- `d615be4` tracks RTP sequence numbers. After a gap the temporal unit of the
+- The loss commit, "Track RTP sequence numbers and drop temporal units damaged
+  by loss", tracks RTP sequence numbers. After a gap the temporal unit of the
   next packet is discarded, unless its first packet has N=1. A packet that
   arrives late or twice is dropped. A new `packet_loss` telemetry event reports
   the gap, and the existing keyframe handling for packet loss applies.
 - All tests pass and none is tagged `:known_bug` any more. The loss tests now
   state the exact output for any valid packing.
-- `e2820d5` removes the `max_reorder_buffer` option. The depayloader does not
+- The option commit, "Remove the unused max_reorder_buffer option", removes
+  the `max_reorder_buffer` option. The depayloader does not
   reorder: it relies on a jitter buffer upstream and drops late packets.
   Callers that pass the option have to stop doing so.
 
